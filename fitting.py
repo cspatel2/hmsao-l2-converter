@@ -331,11 +331,19 @@ if __name__ == "__main__":
             p=Path("~/local_data_cedar"),
             kind="v2",
             level="l1c",
-            window="5577",
+            window="6300",
             date="20251116",
         )
     fns = info._get_files()
+    print(f"input file: {fns[0].name}")
     outfn = info.replace_version_in_path(fns[0], new_level="l2")
+    print(f"save filename: {outfn.stem}")
+
+    # fn = fns[0]
+    # parent = str(fn.parent).replace("l1c", "l2")
+    # fname = (fn.stem.split('[')[0]).replace('l1c', 'l2') + '.nc'
+    # outfn = Path(parent) / fname
+
     outfn.parent.mkdir(exist_ok=True, parents=True)
 
     print(f"file to save to: {outfn.parent}")
@@ -354,14 +362,15 @@ if __name__ == "__main__":
     
     print(f"saving to {outfn.stem}...")
     nds.to_netcdf(outfn)
+    print(f"Done.")
 
 #%%
-# ds = xr.open_dataset('/home/charmi/local_data_cedar/hmsao-v2/l2/hmsaov2_l2_20251116_5577.nc')
+# ds = xr.open_dataset('/home/charmi/local_data_cedar/hmsao-v2/l2/hmsaov2_l1a_20251116_6300.nc')
 # # %%
 # da = ds.brightness * (4*np.pi * 1e-6) / 1e3
 # da.attrs["units"] = "kR"
 # vmin = np.nanpercentile(da.values, 1)
 # vmax = np.nanpercentile(da.values, 99)
 # plt.figure(figsize=(10, 3), dpi=300)
-# da.plot(x = "tstamp", vmin=vmin, vmax=vmax, cmap= 'Greens')
+# da.plot(x = "tstamp", vmin=vmin, vmax=vmax)
 # %%
