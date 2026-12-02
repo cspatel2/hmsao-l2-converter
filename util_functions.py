@@ -81,63 +81,68 @@ def apply_alignment(sol_ds: xr.DataArray, sky_ds: xr.DataArray, offset:float = N
 def Residual(sf:int,skyspec:Iterable[float],solspec:Iterable[float])-> Iterable[float]:return solspec - sf*skyspec # type: ignore
 
 
-def solar_subtraction_core(sky:np.ndarray, sol:np.ndarray, wavelength:np.ndarray )->np.ndarray:
-    mask = np.isfinite(sky) & np.isfinite(sol)
-    # print(f'sky:{sky}, sol:{sol}')
-    mask = np.isfinite(sky) & np.isfinite(sol)
+def solar_subtraction_core(sky: np.ndarray, sol: np.ndarray, wavelength: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Subtract a scaled solar (Fraunhofer) reference from a daytime sky spectrum.
 
-    # print(mask)
-    if len(mask) <1 :
-        sky_masked = sky
-        sol_masked = sol
-        wavelength_masked = wavelength
-    else:
-        sky_masked = sky[mask]
-        sol_masked = sol[mask]
-        wavelength_masked = wavelength[mask]
-    n = 3
-    leftmask =np.arange(0,30,n)
-    rightmask = np.append(np.arange(-30,-1,n),-1)
-    
-    sf1 = sky_masked[leftmask]/sol_masked[leftmask]
-    sf2 = sky_masked[rightmask]/sol_masked[rightmask]
-    rsf = np.concatenate((sf1, sf2))
-    rwl = np.concatenate((wavelength[leftmask], wavelength[rightmask]))
-    sf = np.interp(wavelength_masked, rwl, rsf)
-    sf_inverse = [1/s for s in sf]
-    sf_inverse = np.array(sf_inverse)
-    scaled_sky = np.asanyarray(sky_masked.copy()) * sf_inverse
-    res = scaled_sky - sol_masked
+    The scale factor sf(λ) = sky/sol is sampled every 3rd pixel in the first and last 30 valid
+    pixels (continuum, away from the emission line) and linearly interpolated across the window.
 
+        E(λ) = sky(λ) - sf(λ) * sol(λ)
+
+    (the old code returned sky/sf - sol = E/sf, i.e. the emission divided by an arbitrary factor;
+    it also indexed the UNMASKED wavelength array with masked-array indices).
+
+    Returns:
+        (E, sf) on the full wavelength grid; NaN where sky or sol is not finite, or if fewer than
+        61 valid pixels exist.
+    """
+    sky = np.asarray(sky, dtype=float)
+    sol = np.asarray(sol, dtype=float)
+    wavelength = np.asarray(wavelength, dtype=float)
+    mask = np.isfinite(sky) & np.isfinite(sol) & (sol != 0)
     res_full = np.full_like(sky, np.nan)
-    res_full[mask] = res
-    return res_full
-    
+    sf_full = np.full_like(sky, np.nan)
+    if mask.sum() < 61:  # need 30 + 30 continuum pixels plus at least one line pixel
+        return res_full, sf_full
+    sky_m, sol_m, wl_m = sky[mask], sol[mask], wavelength[mask]
+    n = 3
+    leftmask = np.arange(0, 30, n)
+    rightmask = np.append(np.arange(-30, -1, n), -1)
+    rsf = np.concatenate((sky_m[leftmask] / sol_m[leftmask], sky_m[rightmask] / sol_m[rightmask]))
+    rwl = np.concatenate((wl_m[leftmask], wl_m[rightmask]))  # masked wavelengths (was unmasked)
+    sf = np.interp(wl_m, rwl, rsf)
+    res_full[mask] = sky_m - sf * sol_m  # was sky/sf - sol
+    sf_full[mask] = sf
+    return res_full, sf_full
 
 
-def apply_solar_subtraction(sol_ds: xr.Dataset, sky_ds: xr.Dataset):
+def apply_solar_subtraction(sol_ds: xr.Dataset, sky_ds: xr.Dataset) -> tuple[xr.DataArray, xr.DataArray]:
+    """Vectorised solar subtraction. Returns (emission, sf), both shaped like sky intensity.
 
+    Noise: with sky and sol independent and sf treated as known,
+        sigma_E^2 = sigma_sky^2 + sf^2 * sigma_sol^2
+    (the caller does this with the returned sf).
+    """
     sol_da = sol_ds['intensity'] if isinstance(sol_ds, xr.Dataset) else sol_ds
     sky_da = sky_ds['intensity'] if isinstance(sky_ds, xr.Dataset) else sky_ds
 
     # Broadcast sol to sky (sol is za,wavelength)
     sol_da = sol_da.expand_dims(tstamp=sky_da.tstamp)
 
-    # wavelength = sky_da.coords["wavelength"].values  # FULL array
-    subtracted = xr.apply_ufunc(
-    solar_subtraction_core,
-    sky_da,
-    sol_da,
-    sky_da.wavelength,
-    input_core_dims=[['wavelength'], ['wavelength'], ['wavelength']],
-    output_core_dims=[['wavelength']],
-    vectorize=True,
-    dask="parallelized",
-    output_dtypes=[sky_da.dtype],
-    dask_gufunc_kwargs={'allow_rechunk': True},
-)
+    subtracted, sf = xr.apply_ufunc(
+        solar_subtraction_core,
+        sky_da,
+        sol_da,
+        sky_da.wavelength,
+        input_core_dims=[['wavelength'], ['wavelength'], ['wavelength']],
+        output_core_dims=[['wavelength'], ['wavelength']],
+        vectorize=True,
+        dask="parallelized",
+        output_dtypes=[sky_da.dtype, sky_da.dtype],
+        dask_gufunc_kwargs={'allow_rechunk': True},
+    )
 
-    return subtracted
+    return subtracted, sf
 
 def find_outlier_pixels(data, tolerance=3, worry_about_edges=True):
     # This function finds the hot or dead pixels in a 2D dataset.

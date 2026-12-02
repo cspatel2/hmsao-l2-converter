@@ -108,8 +108,51 @@ class L2Config:
     obs_location: Tuple[float, float, float]
     soldir: str | Path | None = ''
     save: bool = True
+    rel_height: float = 0.95  # peak_widths rel_height for the line window. 0.8 captured ~93-97% of the line flux; 0.95 captures ~99.9% (6300, 20251117)
+    bgoffset: float = 0.01  # nm gap between line window and background windows
 
-    
+
+def bin_za_mean(ds: xr.Dataset, nbin: int) -> xr.Dataset:
+    """Bin over za by AVERAGING (each L1C pixel is already a radiance, so a sum over rows would
+    multiply the brightness by nbin).
+
+    intensity, cal_err : mean over valid rows (cal_err is a fully correlated systematic, so it
+                         averages linearly like the intensity)
+    noise              : sqrt(sum sigma_i^2) / N_valid   (independent random errors of a mean)
+    """
+    valid = ds.intensity.notnull()
+    out = ds.coarsen(za=nbin, boundary='trim').mean(skipna=True)  # type: ignore
+    nvalid = valid.coarsen(za=nbin, boundary='trim').sum()
+    var_sum = (ds.noise.where(valid) ** 2).coarsen(za=nbin, boundary='trim').sum(skipna=True)  # type: ignore
+    out['noise'] = np.sqrt(var_sum) / nvalid.where(nvalid > 0)
+    out['noise'].attrs = ds.noise.attrs
+    return out
+
+
+def integrate_window(nds: xr.Dataset, start: float, end: float) -> Dict[str, xr.DataArray]:
+    """Integrate a spectral window over wavelength (per-nm radiance -> radiance).
+
+    Returns per-pixel-mean quantities as well, so windows with different pixel counts can be compared:
+        I     = sum(I_i) * dwl                (radiance in window)
+        sigma = sqrt(sum sigma_i^2) * dwl     (independent random)
+        cal   = sum(cal_i) * dwl              (fully correlated -> linear)
+        npix  = number of valid wavelength pixels
+    All-NaN windows give NaN (min_count=1), not 0.
+    """
+    sub = nds.sel(wavelength=slice(start, end))
+    dwl = float(np.mean(np.diff(nds.wavelength)))  # nm
+    valid = sub.intensity.notnull()
+    out = {
+        'I': sub.intensity.sum('wavelength', skipna=True, min_count=1) * dwl,
+        'sigma': np.sqrt((sub.noise.where(valid) ** 2).sum('wavelength', skipna=True, min_count=1)) * dwl,
+        'npix': valid.sum('wavelength'),
+    }
+    if 'cal_err' in sub:
+        out['cal'] = sub.cal_err.where(valid).sum('wavelength', skipna=True, min_count=1) * dwl
+    return out
+
+
+
 def l1c_to_l2_converter(win: str, date: str, config: L2Config, root_glob: str = '') -> xr.Dataset | None:
     # LOCATION
     LOCATION = {
@@ -150,7 +193,7 @@ def l1c_to_l2_converter(win: str, date: str, config: L2Config, root_glob: str = 
     da = nds.where(nds.sza > astro_twilight, drop=True)  # nighttime only
     da = da.intensity.sel(wavelength=wlslice).sum(dim='tstamp', skipna=True)
     bdict = get_feature_bounds(
-        win, da, bgoffset=0.01, prominence=0.5, rel_height=0.8, returnfullds=False)
+        win, da, bgoffset=config.bgoffset, prominence=0.5, rel_height=config.rel_height, returnfullds=False)
     del da
     if bool(np.isnan([v for k, v in bdict.items()]).any()):  # type: ignore
         raise ValueError(
@@ -168,12 +211,9 @@ def l1c_to_l2_converter(win: str, date: str, config: L2Config, root_glob: str = 
     ccdtemp = nds.ccdtemp
     nds = nds.drop_vars(['exposure', 'ccdtemp'])
 
-    # 2. bin data along za
-    ZABINSIZE = int(np.ceil(config.zabinsize/np.mean(np.diff(nds.za.values))))
-    # bin
-    coarsen = nds.coarsen(za=ZABINSIZE, boundary='trim')
-    nds = coarsen.sum(skipna=True)  # type: ignore
-    nds = nds.assign(noise=coarsen.reduce(rms_func).noise)
+    # 2. bin data along za: MEAN, not sum (B1). round, not ceil: 0.25/0.0323 = 7.7 -> 8 rows.
+    ZABINSIZE = max(1, int(round(config.zabinsize / abs(np.mean(np.diff(nds.za.values))))))
+    nds = bin_za_mean(nds, ZABINSIZE)
 
     # 3. separate daytime and nighttime data
     civil_twilight = 90 + 6  #deg
@@ -189,22 +229,31 @@ def l1c_to_l2_converter(win: str, date: str, config: L2Config, root_glob: str = 
         solards = xr.open_mfdataset(solar_fnames, combine='by_coords')
         solards = solards.sel(wavelength=wlslice)
         solards = solards.drop_vars(['exposure', 'ccdtemp', 'za'])
-        # bin solar data along za
-        solar_coarsen = solards.coarsen(za=ZABINSIZE, boundary='trim')
-        solards = solar_coarsen.mean(skipna=True) #type: ignore
-        solards = solards.assign(noise = solar_coarsen.reduce(rms_func).noise)
+        # bin solar data along za: mean for intensity, sqrt(sum sigma^2)/N for noise (A7)
+        solards = bin_za_mean(solards, ZABINSIZE)
+        # time mean of the solar reference: noise of a MEAN, sqrt(sum sigma^2)/N_t
+        nt = solards.intensity.notnull().sum('tstamp')
+        solar_noise = np.sqrt((solards.noise.where(solards.intensity.notnull()) ** 2).sum('tstamp')) / nt.where(nt > 0)
         solards = solards.mean('tstamp', skipna=True)
-        intensity_attrs = solards.intensity.attrs
-        noise_attrs = solards.noise.attrs
+        solards['noise'] = solar_noise
+        intensity_attrs = dayds.intensity.attrs
+        noise_attrs = dayds.noise.attrs
 
         # do solar subtraction to extract emission spectra
         # 1.  match peaks of both spectra
         a = apply_alignment(solards, dayds.copy(), -0.015)
         solards['intensity'] = a.mean('tstamp', skipna=True)
-        # 2. scale solar spectra to match peak intensity in data spectra
-        # 3. subtract scaled solar spectra from data spectra
-        
-        s = apply_solar_subtraction(solards, dayds)
+        # 2. scale solar spectra to the sky continuum (sf, per wavelength)
+        # 3. subtract: E = sky - sf*sol  (B5; was sky/sf - sol)
+        s, sf = apply_solar_subtraction(solards, dayds)
+        sol_noise = solards.noise.expand_dims(tstamp=dayds.tstamp)
+        dayds['noise'] = np.sqrt(dayds.noise ** 2 + (sf * sol_noise) ** 2)
+        if 'cal_err' in dayds:
+            # sky and solar reference share the same calibration -> fully correlated: δE = δsky - sf·δsol
+            if 'cal_err' in solards:
+                dayds['cal_err'] = np.abs(dayds.cal_err - sf * solards.cal_err.expand_dims(tstamp=dayds.tstamp))
+            else:
+                dayds['cal_err'] = dayds.cal_err * np.nan
         dayds['intensity'] = s
         dayds.intensity.attrs  = intensity_attrs
         dayds.noise.attrs  = noise_attrs
@@ -213,6 +262,8 @@ def l1c_to_l2_converter(win: str, date: str, config: L2Config, root_glob: str = 
         # # if no solar subtraction, set daytime data to nan
         dayds.intensity.data = np.full(dayds.intensity.shape, np.nan)
         dayds.noise.data = np.full(dayds.noise.shape, np.nan)
+        if 'cal_err' in dayds:
+            dayds.cal_err.data = np.full(dayds.cal_err.shape, np.nan)
 
     # 5. reconstruct the full dataset
     del nds
@@ -224,81 +275,54 @@ def l1c_to_l2_converter(win: str, date: str, config: L2Config, root_glob: str = 
 
     #### line brightness calculation ##########
 
-    # 1. calculate line brightness for backgrounds (by sum)
-    bck_ = []  # list of dataarrays for backgrounds
-    for i in range(1, 3):
-        start, end = bdict[f'b{i}_start'], bdict[f'b{i}_end']
-        # intensity is in Rayleigh/nm
-        bds = nds.sel(wavelength=slice(start, end))
-        DWL = np.mean(np.diff(nds.wavelength))  # nm
-        # intergrate over wavelength to get Rayleigh
-        bds = bds.sum(dim='wavelength', skipna=True) * DWL
-        bds = bds.assign(noise=nds.sel(wavelength=slice(
-            start, end)).noise.reduce(rms_func, dim='wavelength') * DWL)
-        bck_.append(bds)
-    # average background dataarrays
-    bckds = xr.concat(bck_, dim='idx')
-    del bck_
-    bckds = bckds.assign(
-        intensity=bckds.intensity.mean(dim='idx'),
-        noise=bckds.noise.reduce(rms_func, dim='idx') / bckds.idx.size,
-    )
+    # 1. background: mean per-pixel level of the two background windows, scaled to the line
+    #    window's pixel count (identical to (B1+B2)/2 when all windows have equal pixel counts,
+    #    robust when they differ by a pixel).
+    units = nds.intensity.attrs['units'].replace('nm', '').replace('/.', '').rstrip('/.')
+    has_cal = 'cal_err' in nds
+    line = integrate_window(nds, bdict['start'], bdict['stop'])
+    b1 = integrate_window(nds, bdict['b1_start'], bdict['b1_end'])
+    b2 = integrate_window(nds, bdict['b2_start'], bdict['b2_end'])
+    nbg = b1['npix'] + b2['npix']
+    scale = line['npix'] / nbg.where(nbg > 0)  # (line pixels) / (all background pixels)
+    bg = (b1['I'] + b2['I']) * scale                                 # background inside line window
+    bg_err = np.sqrt(b1['sigma'] ** 2 + b2['sigma'] ** 2) * scale    # random, independent windows
+    # 2. line minus background
+    L = line['I'] - bg
+    L_err = np.sqrt(line['sigma'] ** 2 + bg_err ** 2)                # random errors add in quadrature
 
-    # 2. calculate line brightness for features (by sum) and background substraction
-    # line_ = [] #list of dataarrays for features
-    start, end = bdict['start'], bdict['stop']
-    lds = nds.sel(wavelength=slice(start, end))  # intensity is in Rayleigh/nm
-    DWL = np.mean(np.diff(nds.wavelength))  # nm
-    # intergrate over wavelength to get Rayleigh
-    lds = lds.sum(dim='wavelength', skipna=True) * DWL
-    lds = lds.assign(
-        noise=nds.sel(wavelength=slice(start, end)).noise.reduce(
-            rms_func, dim='wavelength') * DWL
-    )
-    # noise propogation for background subtraction
-    noise = np.sqrt(lds.noise**2 + bckds.noise**2)
-    # background subtraction
-    lds -= bckds.intensity
-
-    lds = lds.assign(noise=noise)
-    lds = lds.rename(
-        {'intensity': f'{win}',
-            'noise': f'{win}_err'}
-    )
-    lds[f'{win}'].attrs = {
-        'units': nds.intensity.attrs['units'].replace('nm',''),
-        'description': f'Line brightness of {wl} nm feature after background subtraction'
+    out_vars = {
+        f'{win}': (L, {
+            'units': units,
+            'description': f'Line brightness of {wl} nm feature after background subtraction'}),
+        f'{win}_err': (L_err, {
+            'units': units,
+            'description': f'1-sigma random (photon + read + dark) uncertainty in line brightness of {wl} nm feature after background subtraction. Independent between time samples.'}),
+        'bg': (bg, {
+            'units': units,
+            'long_name': 'Mean Background Brightness',
+            'description': 'Background (mean of the two background windows) integrated over the width of the line window'}),
+        'bg_err': (bg_err, {
+            'units': units,
+            'long_name': 'Mean Background Brightness Error',
+            'description': '1-sigma random uncertainty of bg, assuming independent pixels. Under-estimates the true scatter of bg by ~1.3-1.5x because the detector read noise has a row-correlated component (detector rows run along wavelength). That component cancels in the line - bg difference, so the line error is unaffected.'}),
     }
-    lds[f'{win}_err'].attrs = {
-        'units': nds.intensity.attrs['units'].replace('nm',''),
-        'description': f'Uncertainty in line brightness of {wl} nm feature after background subtraction'
-    }
-    # line_.append(lds)
+    if has_cal:
+        # calibration error is fully correlated between line and background windows (same k map),
+        # so it propagates LINEARLY: δ(L - B) = δL - δB
+        bg_cal = (b1['cal'] + b2['cal']) * scale
+        out_vars[f'{win}_cal_err'] = (np.abs(line['cal'] - bg_cal), {
+            'units': units,
+            'description': f'1-sigma calibration (systematic) uncertainty of {win}. Fully correlated in time and za: do NOT add in quadrature when averaging over time; add in quadrature with {win}_err only for a single sample.'})
+        out_vars['bg_cal_err'] = (np.abs(bg_cal), {
+            'units': units,
+            'description': '1-sigma calibration (systematic) uncertainty of bg'})
+    saveds = xr.Dataset({k: v[0].assign_attrs(v[1]) for k, v in out_vars.items()})
 
-    ##### FINAL DATASET PREPARATION AND SAVING ##########
-    # 1. rename variables
-    bckds = bckds.rename(
-        {'intensity': f'bg',
-            'noise': f'bg_err'}
-    )
-    bckds = bckds.assign_attrs({
-        'units': nds.intensity.attrs['units'].replace('nm',''),
-        'long_name': 'Mean Background Brightness',
-        'description': 'Background line brightness after integration over background windows'
-    })
-    bckds[f'bg_err'].attrs = {
-        'units': nds.intensity.attrs['units'].replace('nm',''),
-        'long_name': 'Mean Background Brightness Error',
-        'description': 'Error in background line brightness after integration over background windows'
-    }
-
-    # 2. merge line and background datasets
-    dslist = [lds, bckds]
-    saveds = xr.merge(dslist, compat='override')
-
-    if config.soldir is None: # make sure the daytimne data is nan if no solar data provided
-        saveds[f'{win}'].sel(tstamp = dayds.tstamp.data).data = np.full((dayds.tstamp.size, dayds.za.size), np.nan)
-        saveds[f'bg'].sel(tstamp = dayds.tstamp.data).data = np.full((dayds.tstamp.size, dayds.za.size), np.nan)
+    if config.soldir is None: # make sure the daytime data is nan if no solar data provided
+        isnight = xr.DataArray(sza.values > daytime_sza_cutoff, dims='tstamp', coords={'tstamp': sza.tstamp})
+        for v in list(saveds.data_vars):
+            saveds[v] = saveds[v].where(isnight)
 
     saveds = saveds.assign_coords(
         dict(
